@@ -9,6 +9,8 @@ Scenariusze:
  5. create_event z RRULE (cykliczny tygodniowy)
  6. update_event — zmiana tytułu
  7. delete_event — usunięcie testowego eventu
+ 8. multi-calendar — lista kalendarzy, create/list/delete w kalendarzu niedomyślnym
+    (pomijany, gdy konto ma tylko jeden kalendarz)
 
 Uruchamianie:
     TUTA_EMAIL=your@tuta.com TUTA_PASSWORD=... /usr/bin/python3.11 run.py tests/it_calendar.py
@@ -24,10 +26,17 @@ if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
 from tutamcp.config import load_config
+from tutamcp.calendars import load_calendars, resolve_calendar, fetch_events
 from tutamcp.session import SessionManager
 from tutamcp.tools_calendar import (
     _rrule_to_text, _parse_rrule_text, _parse_iso_dt, _format_dt, _event_to_dict
 )
+
+
+async def _get_calendar_info(client, session) -> tuple:
+    """(group_id, group_key, key_version, short_list, long_list) kalendarza domyślnego."""
+    cal, _ = resolve_calendar(await load_calendars(client, session), None)
+    return cal.id, cal.group_key, cal.key_version, cal.short_list, cal.long_list
 
 
 async def run_tests() -> None:
@@ -113,7 +122,6 @@ async def run_tests() -> None:
     test_end = test_start + timedelta(hours=2)
 
     async def _create_event(client, session):
-        from tutamcp.tools_calendar import _get_calendar_info
         from tuta.api import CalendarEvent
         ev = CalendarEvent(
             uid="",
@@ -149,7 +157,6 @@ async def run_tests() -> None:
     allday_end = allday_start + timedelta(days=1)
 
     async def _create_allday(client, session):
-        from tutamcp.tools_calendar import _get_calendar_info
         from tuta.api import CalendarEvent
         ev = CalendarEvent(
             uid="",
@@ -185,7 +192,6 @@ async def run_tests() -> None:
     assert rr is not None
 
     async def _create_recurring(client, session):
-        from tutamcp.tools_calendar import _get_calendar_info
         from tuta.api import CalendarEvent
         ev = CalendarEvent(
             uid="",
@@ -217,7 +223,6 @@ async def run_tests() -> None:
     print("\n=== Test 6: update_event (zmiana tytułu) ===")
 
     async def _update(client, session):
-        from tutamcp.tools_calendar import _get_calendar_info
         from tuta.api import CalendarEvent
         # Pobierz istniejący event bezpośrednio przez ID
         _, group_key, _ = await client.get_calendar_group_key(session)
@@ -281,6 +286,49 @@ async def run_tests() -> None:
         still_there = any(e.list_id == lid and e.elem_id == eid for e in events_final)
         assert not still_there, f"Event [{lid[:12]}..., {eid[:12]}...] nadal widoczny po usunięciu"
     print(f"  OK: wszystkie testowe eventy usunięte")
+
+    # ── Test 8: multi-calendar ───────────────────────────────────────────────
+    print("\n=== Test 8: multi-calendar (kalendarz niedomyślny) ===")
+    calendars = await sm.call(load_calendars)
+    print(f"  Kalendarze: {[(c.id, c.name, c.is_default) for c in calendars]}")
+    assert calendars and calendars[0].is_default, "Pierwszy kalendarz powinien być domyślny"
+    assert len({c.id for c in calendars}) == len(calendars), "calendar_id muszą być unikalne"
+
+    if len(calendars) < 2:
+        print("  SKIP: konto ma tylko jeden kalendarz — utwórz drugi w aplikacji Tuta")
+    else:
+        other = calendars[1]
+        from tuta.api import CalendarEvent
+
+        async def _create_in_other(client, session):
+            ev = CalendarEvent(
+                uid="", summary="[tutamcp test] multi-calendar",
+                start=test_start, end=test_end, location="", description="",
+                all_day=False, sequence=0,
+            )
+            return await client.create_calendar_event_api(
+                session, other.group_key, other.id, other.short_list,
+                other.long_list, ev, other.key_version,
+            )
+
+        mc_list, mc_elem = await sm.call(_create_in_other)
+
+        async def _events_of(client, session, cal):
+            return await fetch_events(client, session, cal)
+
+        in_other = await sm.call(lambda c, s: _events_of(c, s, other))
+        assert any(e.elem_id == mc_elem for e in in_other), "Event nie w kalendarzu docelowym"
+        in_default = await sm.call(lambda c, s: _events_of(c, s, calendars[0]))
+        assert not any(e.elem_id == mc_elem for e in in_default), "Event wyciekł do kalendarza domyślnego"
+        print("  OK: event utworzony tylko w wybranym kalendarzu")
+
+        async def _delete_mc(client, session):
+            await client.delete_calendar_event_api(session, mc_list, mc_elem)
+
+        await sm.call(_delete_mc)
+        in_other = await sm.call(lambda c, s: _events_of(c, s, other))
+        assert not any(e.elem_id == mc_elem for e in in_other), "Event nadal widoczny po usunięciu"
+        print("  OK: event usunięty")
 
     await sm.close()
     print("\n=== Wszystkie testy PASSED ===")

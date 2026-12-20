@@ -2,7 +2,7 @@
 
 MCP server giving Claude access to a [Tuta](https://tuta.com) account: mail, calendar, contacts, and drive. Each module is enabled independently. Built on top of [tutaproxy](https://github.com/peix2/tutaproxy-public)'s `TutaClient` — no direct Tuta API calls.
 
-**30 MCP tools** across 4 modules. Requires [tutaproxy-public](https://github.com/peix2/tutaproxy-public) ≥ v1.3.10.
+**31 MCP tools** across 4 modules. Requires [tutaproxy-public](https://github.com/peix2/tutaproxy-public) ≥ v1.3.10.
 
 ## Quickstart — Docker
 
@@ -172,10 +172,11 @@ Treat the secret like a password: keep it in the `chmod 600` credentials file, o
 
 | Tool | Description |
 |---|---|
-| `tuta_calendar_list_events` | List events in a date range (recurring events always included) |
-| `tuta_calendar_create_event` | Create event with optional RRULE recurrence |
-| `tuta_calendar_update_event` | Update event |
-| `tuta_calendar_delete_event` | Delete event |
+| `tuta_calendar_list_calendars` | List all calendars (own and shared): `id`, `name`, `is_default` |
+| `tuta_calendar_list_events` | List events in a date range (recurring events always included); all calendars, or one via `calendar_id` |
+| `tuta_calendar_create_event` | Create event with optional RRULE recurrence; `calendar_id` picks the target calendar (default: first) |
+| `tuta_calendar_update_event` | Update event; stays in its calendar unless `calendar_id` moves it |
+| `tuta_calendar_delete_event` | Delete event; optional `calendar_id` refuses the delete if the event is in another calendar |
 
 Note: editing a single occurrence of a recurring series is not supported.
 

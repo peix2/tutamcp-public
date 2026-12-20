@@ -10,6 +10,14 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
+from tutamcp.calendars import (
+    calendar_for_list,
+    fetch_events,
+    is_session_error,
+    load_calendars,
+    resolve_calendar,
+    skip_note,
+)
 from tutamcp.errors import safe_call as _safe_call
 
 logger = logging.getLogger(__name__)
@@ -143,9 +151,10 @@ def _format_dt(dt: Optional[datetime], all_day: bool) -> Optional[str]:
     return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def _event_to_dict(ev) -> dict:
+def _event_to_dict(ev, calendar_id: Optional[str] = None) -> dict:
     """Konwertuje CalendarEvent → słownik dla MCP response."""
     return {
+        "calendar_id": calendar_id,
         "list_id": ev.list_id,
         "elem_id": ev.elem_id,
         "uid": ev.uid,
@@ -161,41 +170,44 @@ def _event_to_dict(ev) -> dict:
     }
 
 
-async def _get_calendar_info(client, session) -> tuple:
-    """Pobiera (group_id, group_key, key_version, short_list_id, long_list_id)."""
-    group_id, group_key, key_version = await client.get_calendar_group_key(session)
-    root = await client._get_tutanota(
-        client._url("tutanota", "calendargrouproot", group_id),
-        token=session.access_token,
-    )
-
-    def _unpack(val):
-        if isinstance(val, list):
-            return val[-1] if val else ""
-        return val or ""
-
-    short_list = _unpack(root.get("954", ""))
-    long_list = _unpack(root.get("955", ""))
-    return group_id, group_key, key_version, short_list, long_list
-
-
 def register_calendar_tools(mcp, cfg, sm) -> None:
     """Rejestruje narzędzia kalendarza w serwerze FastMCP."""
+
+    @mcp.tool()
+    async def tuta_calendar_list_calendars() -> dict[str, Any]:
+        """
+        Lists all calendars of the account (own and shared).
+
+        Returns calendars[]: id (use as calendar_id in the other calendar tools),
+        name (null for the default "Private" calendar or when the name cannot be
+        decrypted with the current account's permissions), is_default (the calendar
+        used when calendar_id is omitted on create/update).
+        """
+        calendars, err = await _safe_call(sm, load_calendars)
+        if err:
+            return err
+        return {
+            "calendars": [c.to_public_dict() for c in calendars],
+            "count": len(calendars),
+        }
 
     @mcp.tool()
     async def tuta_calendar_list_events(
         start: Optional[str] = None,
         end: Optional[str] = None,
+        calendar_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
-        Lists calendar events, optionally filtered by date range.
+        Lists calendar events, optionally filtered by date range and calendar.
 
         Parameters:
         - start: Filter start (ISO 8601: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS).
                  Events ending before this are excluded.
         - end:   Filter end (ISO 8601). Events starting after this are excluded.
+        - calendar_id: Only events of this calendar (id from tuta_calendar_list_calendars).
+                 Omit to list events of ALL calendars.
 
-        Returns list of events. Each event includes: list_id, elem_id (needed for
+        Returns list of events. Each event includes: calendar_id, list_id, elem_id (needed for
         update/delete), uid, summary, start, end, all_day, location, description,
         rrule (RRULE string if recurring), recurrence_id (if occurrence exception).
 
@@ -217,17 +229,39 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
                 return {"error": str(e)}
 
         async def _get(client, session):
-            return await client.get_calendar_events(session)
+            skipped_load: list[dict] = []
+            calendars = await load_calendars(client, session, with_names=False,
+                                             skipped=skipped_load)
+            if calendar_id is not None:
+                cal, cal_err = resolve_calendar(calendars, calendar_id, skipped_load)
+                if cal_err:
+                    return cal_err
+                # jawnie wskazany kalendarz: błąd ma być błędem, nie cichym pominięciem
+                return {"pairs": [(cal.id, ev) for ev in await fetch_events(client, session, cal)],
+                        "skipped": []}
+            pairs = []
+            skipped = [{"calendar_id": s["id"], "error": s["error"]} for s in skipped_load]
+            for cal in calendars:
+                try:
+                    pairs.extend((cal.id, ev) for ev in await fetch_events(client, session, cal))
+                except Exception as e:
+                    if is_session_error(e):
+                        raise
+                    logger.warning("list_events: pomijam kalendarz %s: %s", cal.id, e)
+                    skipped.append({"calendar_id": cal.id, "error": str(e)})
+            return {"pairs": pairs, "skipped": skipped}
 
-        events, err = await _safe_call(sm, _get)
+        fetched, err = await _safe_call(sm, _get)
         if err:
             return err
+        if "error" in fetched:
+            return fetched
 
         result = []
-        for ev in events:
+        for cal_id, ev in fetched["pairs"]:
             # Eventy cykliczne: zawsze dołącz (nie rozwijamy RRULE)
             if ev.rrule is not None:
-                result.append(_event_to_dict(ev))
+                result.append(_event_to_dict(ev, cal_id))
                 continue
             # Filtr overlap: ev.start < end_dt AND ev.end > start_dt
             ev_start = ev.start
@@ -240,10 +274,13 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
                 continue
             if end_dt and ev_start and ev_start >= end_dt:
                 continue
-            result.append(_event_to_dict(ev))
+            result.append(_event_to_dict(ev, cal_id))
 
         result.sort(key=lambda e: e.get("start") or "")
-        return {"events": result, "count": len(result)}
+        out: dict[str, Any] = {"events": result, "count": len(result)}
+        if fetched["skipped"]:
+            out["skipped_calendars"] = fetched["skipped"]
+        return out
 
     @mcp.tool()
     async def tuta_calendar_create_event(
@@ -254,6 +291,7 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         description: str = "",
         location: str = "",
         rrule: Optional[str] = None,
+        calendar_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Creates a new calendar event.
@@ -269,8 +307,11 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         - location:    Event location (optional).
         - rrule:       Recurrence rule string without 'RRULE:' prefix, e.g.
                        'FREQ=WEEKLY;BYDAY=MO,WE' or 'FREQ=MONTHLY;INTERVAL=2' (optional).
+        - calendar_id: Target calendar (id from tuta_calendar_list_calendars).
+                       Omit to use the default calendar.
 
-        Returns list_id and elem_id of the created event (needed for update/delete).
+        Returns list_id and elem_id of the created event (needed for update/delete)
+        and the calendar_id it was created in.
         """
         try:
             start_dt = _parse_iso_dt(start)
@@ -307,19 +348,27 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         )
 
         async def _create(client, session):
-            group_id, group_key, key_version, short_list, long_list = \
-                await _get_calendar_info(client, session)
-            return await client.create_calendar_event_api(
-                session, group_key, group_id, short_list, long_list, ev, key_version
+            skipped_load: list[dict] = []
+            calendars = await load_calendars(client, session, with_names=False,
+                                             skipped=skipped_load)
+            cal, cal_err = resolve_calendar(calendars, calendar_id, skipped_load)
+            if cal_err:
+                return cal_err
+            list_id, elem_id = await client.create_calendar_event_api(
+                session, cal.group_key, cal.id, cal.short_list, cal.long_list, ev, cal.key_version
             )
+            return {"calendar_id": cal.id, "list_id": list_id, "elem_id": elem_id}
 
         result, err = await _safe_call(sm, _create)
         if err:
             return err
-        list_id, elem_id = result
+        if "error" in result:
+            return result
+        list_id, elem_id = result["list_id"], result["elem_id"]
         logger.info("tuta_calendar_create_event: %r → [%s, %s]", summary, list_id[:12], elem_id[:12])
         return {
             "status": "created",
+            "calendar_id": result["calendar_id"],
             "list_id": list_id,
             "elem_id": elem_id,
             "summary": summary,
@@ -332,6 +381,7 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
     async def tuta_calendar_delete_event(
         list_id: str,
         elem_id: str,
+        calendar_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Permanently deletes a calendar event.
@@ -339,17 +389,33 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         Parameters:
         - list_id: Event list ID (from tuta_calendar_list_events or create).
         - elem_id: Event element ID.
+        - calendar_id: Optional safety check: the delete is refused unless the event
+                 belongs to this calendar (id from tuta_calendar_list_calendars).
 
         Warning: deleting a recurring event (with rrule) deletes the master event
         and all its occurrences. Individual occurrence exceptions (recurrence_id ≠ null)
         can be deleted independently.
         """
         async def _delete(client, session):
+            if calendar_id is not None:
+                skipped_load: list[dict] = []
+                calendars = await load_calendars(client, session, with_names=False,
+                                                 skipped=skipped_load)
+                cal, cal_err = resolve_calendar(calendars, calendar_id, skipped_load)
+                if cal_err:
+                    return cal_err
+                owner = calendar_for_list(calendars, list_id)
+                if owner is None or owner.id != cal.id:
+                    return {"error": f"Event [{list_id}, {elem_id}] does not belong to calendar "
+                                     f"{calendar_id}." + skip_note(skipped_load)}
             await client.delete_calendar_event_api(session, list_id, elem_id)
+            return None
 
-        _, err = await _safe_call(sm, _delete)
+        guard_err, err = await _safe_call(sm, _delete)
         if err:
             return err
+        if guard_err:
+            return guard_err
         logger.info("tuta_calendar_delete_event: [%s, %s]", list_id[:12], elem_id[:12])
         return {"status": "deleted", "list_id": list_id, "elem_id": elem_id}
 
@@ -364,6 +430,7 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         description: Optional[str] = None,
         location: Optional[str] = None,
         rrule: Optional[str] = None,
+        calendar_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Updates a calendar event (implemented as delete + recreate).
@@ -380,6 +447,8 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         - description: New description (optional).
         - location:    New location (optional).
         - rrule:       New recurrence rule (optional). Pass empty string "" to remove recurrence.
+        - calendar_id: Move the event to this calendar (id from tuta_calendar_list_calendars).
+                       Omit to keep the event in its current calendar.
 
         Returns new list_id and elem_id (these change after update since Tuta recreates the event).
 
@@ -388,16 +457,29 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         """
         # Pobierz istniejący event bezpośrednio przez ID
         async def _fetch(client, session):
-            _, group_key, _ = await client.get_calendar_group_key(session)
+            skipped_load: list[dict] = []
+            calendars = await load_calendars(client, session, with_names=False,
+                                             skipped=skipped_load)
+            source = calendar_for_list(calendars, list_id)
+            if source is None:
+                return {"error": f"Event [{list_id}, {elem_id}] does not belong to any "
+                                 "loadable calendar of the account." + skip_note(skipped_load)}
+            target, cal_err = (resolve_calendar(calendars, calendar_id, skipped_load)
+                               if calendar_id is not None else (source, None))
+            if cal_err:
+                return cal_err
             raw = await client._get_tutanota(
                 client._url("tutanota", "calendarevent", list_id, elem_id),
                 token=session.access_token,
             )
-            return client._decrypt_calendar_event(raw, group_key)
+            return {"event": client._decrypt_calendar_event(raw, source.group_key), "target": target}
 
-        existing, err = await _safe_call(sm, _fetch)
+        fetched, err = await _safe_call(sm, _fetch)
         if err:
             return err
+        if "error" in fetched:
+            return fetched
+        existing, target = fetched["event"], fetched["target"]
         if existing is None:
             return {"error": f"Event nie znaleziony lub błąd deszyfrowania: [{list_id}, {elem_id}]"}
 
@@ -450,22 +532,43 @@ def register_calendar_tools(mcp, cfg, sm) -> None:
         )
 
         async def _update(client, session):
-            # Usuń stary, utwórz nowy
-            await client.delete_calendar_event_api(session, list_id, elem_id)
-            group_id, group_key, key_version, short_list, long_list = \
-                await _get_calendar_info(client, session)
+            # Najpierw utwórz nowy: jeśli create się nie powiedzie (np. 403 na
+            # kalendarzu tylko-do-odczytu), stary event zostaje nietknięty.
             return await client.create_calendar_event_api(
-                session, group_key, group_id, short_list, long_list, new_ev, key_version
+                session, target.group_key, target.id, target.short_list,
+                target.long_list, new_ev, target.key_version
             )
 
         result, err = await _safe_call(sm, _update)
         if err:
             return err
         new_list_id, new_elem_id = result
+
+        async def _delete_old(client, session):
+            await client.delete_calendar_event_api(session, list_id, elem_id)
+
+        _, del_err = await _safe_call(sm, _delete_old)
+        if del_err:
+            logger.error("tuta_calendar_update_event: nowy [%s,%s] utworzony, ale usunięcie "
+                         "starego [%s,%s] nie powiodło się", new_list_id[:12], new_elem_id[:12],
+                         list_id[:12], elem_id[:12])
+            # celowo nie "error": model nie powinien ponawiać update (trzecia kopia)
+            return {
+                "status": "updated_with_duplicate",
+                "warning": "The updated event was created, but the old one could not be deleted "
+                           f"({del_err.get('error')}). The event now exists twice; do NOT retry "
+                           "the update, only delete old_list_id/old_elem_id.",
+                "calendar_id": target.id,
+                "new_list_id": new_list_id,
+                "new_elem_id": new_elem_id,
+                "old_list_id": list_id,
+                "old_elem_id": elem_id,
+            }
         logger.info("tuta_calendar_update_event: [%s,%s] → [%s,%s]",
                     list_id[:12], elem_id[:12], new_list_id[:12], new_elem_id[:12])
         return {
             "status": "updated",
+            "calendar_id": target.id,
             "list_id": new_list_id,
             "elem_id": new_elem_id,
             "summary": new_summary,

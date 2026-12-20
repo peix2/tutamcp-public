@@ -6,3 +6,4 @@ __pycache__/
 credentials*
 !config.example.env
 tuta/
+creds*.env

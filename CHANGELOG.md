@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.0
+
+- Multi-calendar support: new `tuta_calendar_list_calendars` tool (id, name, is_default). `calendar_id` is now optional on `tuta_calendar_list_events` (omitted = all calendars, each event carries its `calendar_id`), `tuta_calendar_create_event` (omitted = default calendar), `tuta_calendar_update_event` (stays in its calendar; `calendar_id` moves it) and `tuta_calendar_delete_event` (safety check).
+- Fixed: `tuta_calendar_update_event` always recreated the event in the first calendar, and could not read events of other calendars.
+- `tuta_calendar_update_event` now creates the new event before deleting the old one, so a failed create (e.g. 403 on a read-only shared calendar) no longer loses the event. If only the delete fails, the response has `status: "updated_with_duplicate"` and both ID pairs (deliberately not an `error`, so a retry does not create a third copy).
+- If the default calendar cannot be loaded, no other calendar silently takes over as default: calls without `calendar_id` return an error, and errors for a skipped calendar include the skip reason.
+- A calendar that cannot be loaded (bad key, 403/404) is skipped instead of breaking all calendar tools; `tuta_calendar_list_events` without `calendar_id` returns the events that loaded plus `skipped_calendars`. Names are only fetched by `tuta_calendar_list_calendars`.
+- Calendar names need the customer group key (account admin); otherwise `name` is `null`. The default calendar also has `name: null`.
+
+## v0.1.9 (2026-10-22)
+
+- Bumped bundled tutaproxy to `v1.3.19` (`TUTAPROXY_REF`) — PKCS7-on-keys fix (tutaproxy issue #3).
+
+## v0.1.8 (2026-09-14)
+
+- Bumped bundled tutaproxy to `v1.3.17` (`TUTAPROXY_REF`) — fixes Tuta 474 `InvalidSoftwareVersion`.
+
 ## v0.1.7 (2026-07-29)
 
 - Added TOTP two-factor authentication support: set `TUTA_TOTP_SECRET` (base32 secret from the Tuta app) in the credentials file or environment and tutamcp completes the second-factor challenge at login. TOTP only; U2F/WebAuthn are not supported. Enabling/disabling 2FA is done in the official Tuta app.
